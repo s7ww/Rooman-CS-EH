@@ -1,0 +1,452 @@
+Cybersecurity Knowledge Graph + AI Investigation Platform
+Project Context / Handoff Document
+Purpose: This document captures the architecture discussion and decisions made so far so that another AI agent on another PC can understand the project, continue the discussion, and avoid repeating the same conceptual explanations.
+1. Project Goal
+The project is intended to be a cybersecurity/IT investigation platform that combines information from multiple enterprise data sources—primarily Splunk, Databricks, and ServiceNow—around a single user-supplied identifier such as an IP address.
+Example user input:
+    10.20.30.45
+
+Desired outcome:
+    The UI should show a connected graph of everything relevant to that IP.
+
+Possible information:
+    IP
+      -> Server / hostname
+      -> Server owner
+      -> Applications
+      -> ServiceNow incidents
+      -> Changes / problems / reports
+      -> Splunk alerts and logs
+      -> Databricks historical/security data
+      -> Other related entities discovered during investigation
+2. Core Product Vision
+The project should ultimately behave like an AI-assisted cybersecurity asset/investigation platform. A user can enter an IP and either inspect the known relationship graph or ask the system to investigate the IP. The system gathers evidence from multiple systems, correlates entities and relationships, stores the resulting knowledge graph, and presents it interactively.
+Example:
+
+User:
+    "Investigate 10.20.30.45"
+
+System:
+    Finds server WEB-PROD-01
+    Finds owner John Smith
+    Finds ServiceNow incidents
+    Finds Splunk security events
+    Finds Databricks historical activity
+    Correlates the evidence
+    Builds/updates the graph
+    Shows graph + evidence + findings
+3. Important Concept: Graph Database vs GraphQL
+GraphQL and a graph database are different technologies and solve different problems. This distinction is fundamental to the project.
+3.1 Graph Database
+A graph database stores data primarily as nodes and relationships. For this project, examples of nodes are IP, Server, User, Incident, Alert, Application, and Report. Relationships describe how those nodes are connected.
+Example graph:
+
+User
+  ^
+  | OWNED_BY
+  |
+Server
+  |
+  | HAS_IP
+  v
+ IP
+  |
+  | HAS_INCIDENT
+  v
+Incident
+A graph database is useful because the application's questions are often traversal questions: 'Starting from this IP, what is connected to it?' or 'What incidents are associated with the server behind this IP, who owns it, and what applications run there?'
+3.2 GraphQL
+GraphQL is an API/query layer. It lets the frontend request the exact data shape it needs from the backend. It does not itself store the graph and does not replace a graph database.
+React UI
+   |
+   | GraphQL query
+   v
+GraphQL API
+   |
+   | database query
+   v
+Neo4j / graph database
+GraphQL can also be used with relational databases such as MySQL. Likewise, Neo4j can be exposed through REST or other APIs. They are independent technologies that happen to fit this project well.
+3.3 Simple comparison
+Technology	Main purpose	In this project
+Neo4j / Graph DB	Store nodes + relationships	Stores the cybersecurity knowledge graph
+GraphQL	Expose/query application data	Lets React request graph data
+Cytoscape.js	Visualize/interact with graphs	Renders the relationship graph in the UI
+4. Proposed Overall Architecture
+                         USER
+                           |
+                           v
+                     React UI
+                  (search + graph)
+                           |
+                        GraphQL
+                           |
+                +----------+----------+
+                |                     |
+                v                     v
+         Graph Query Service    Investigation Agent
+                |                     |
+                v                     v
+              Neo4j                  MCP
+                                      |
+                         +------------+------------+
+                         |            |            |
+                         v            v            v
+                      Splunk      ServiceNow   Databricks
+
+Data sources
+    -> ingestion/extraction
+    -> normalization
+    -> entity resolution / correlation
+    -> graph writer
+    -> Neo4j
+
+GraphQL
+    -> exposes graph/application data to React
+
+Cytoscape.js
+    -> renders the graph
+
+Agent
+    -> decides what to investigate and which tools to call
+
+5. The Major Architectural Correction: Do NOT Let the LLM Invent Relationships
+The initial idea was: an agent fetches information from Splunk, Databricks, and ServiceNow, then the LLM creates the relationships based on its training, and GraphQL renders them. This is unsafe.
+The LLM should not be the authoritative source for factual relationships. Relationships should be derived from actual source data and deterministic correlation/matching rules whenever possible.
+BAD:
+    Source data
+       -> LLM guesses relationships
+       -> graph
+
+BETTER:
+    Source data
+       -> normalize
+       -> deterministic entity resolution/correlation
+       -> graph
+       -> LLM investigates/explains/suggests next steps
+Reason: an LLM could hallucinate that an IP belongs to a server, or that two records refer to the same asset. In a security system, false relationships are dangerous.
+6. Entity Resolution / Normalization — Critical Missing Layer
+Entity resolution means determining when records from different systems refer to the same real-world entity. Normalization means converting differently formatted source data into a common internal format.
+6.1 Why it is necessary
+Different systems may describe the same server differently.
+Splunk:
+    src_ip = 10.20.30.45
+    host   = web-prod-01
+
+ServiceNow:
+    ip_address = 10.20.30.45
+    CI         = WEBPROD01
+
+Databricks:
+    ip       = 10.20.30.45
+    hostname = web-prod-01.company.internal
+A human can recognize that these likely refer to the same server. The system needs an explicit correlation layer to establish that relationship.
+6.2 Normalization
+Convert source-specific records into a common schema.
+Example normalized server entity:
+
+{
+    "entity_type": "server",
+    "hostname": "WEB-PROD-01",
+    "ip": "10.20.30.45",
+    "source": "servicenow",
+    "source_id": "CI12345"
+}
+Normalization can standardize field names, hostname casing, FQDN handling, IP formats, timestamps, asset IDs, source names, and other common fields.
+6.3 Entity resolution
+After normalization, entity resolution determines whether two records represent the same entity.
+Possible matching signals:
+
+    exact IP match
+    hostname match
+    FQDN match
+    ServiceNow CI / asset ID
+    MAC address
+    cloud instance ID
+    domain name
+    other authoritative identifiers
+Start with deterministic rules. Later, AI/fuzzy matching can be used for ambiguous cases, but it should produce a candidate match that is verified or assigned a confidence score rather than silently becoming an authoritative relationship.
+6.4 Example
+Splunk record:
+    web-prod-01
+
+ServiceNow:
+    WEBPROD01
+
+Databricks:
+    web-prod-01.company.internal
+
+Entity Resolution:
+    -> same canonical Server entity: WEB-PROD-01
+
+Graph:
+    IP 10.20.30.45
+         |
+         v
+    Server WEB-PROD-01
+         |
+         v
+    Owner John
+
+7. Proposed Knowledge Graph Schema
+Start with a small, understandable ontology rather than trying to model everything.
+Possible node/entity types:
+
+    IP
+    Server
+    User
+    Incident
+    Alert
+    LogEvent
+    Report
+    Application
+    Database
+    Change
+    Environment
+    Asset
+
+Possible relationships:
+
+    IP -> RESOLVES_TO -> Server
+    Server -> HAS_IP -> IP
+    Server -> OWNED_BY -> User
+    Server -> RUNS -> Application
+    Server -> HAS_INCIDENT -> Incident
+    Incident -> RELATED_TO -> Alert
+    Alert -> OBSERVED_IN -> LogEvent
+    Server -> MENTIONED_IN -> Report
+    Server -> HAS_CHANGE -> Change
+
+8. Provenance / Evidence
+Every important relationship should ideally carry evidence/provenance. The graph should not merely say that two entities are related; it should be possible to explain why.
+Example:
+
+10.20.30.45
+    |
+    | RESOLVES_TO
+    |
+WEB-PROD-01
+
+Evidence:
+    Source: ServiceNow
+    Record: CI12345
+    Retrieved: 2026-08-10 22:10
+    Matching field: ip_address
+    Confidence: HIGH
+This allows the UI to show the evidence behind an edge and makes the system more trustworthy for security analysts.
+9. Confidence
+Not every relationship will have the same certainty. Authoritative ServiceNow asset data might be high confidence, while a relationship inferred from several logs may be lower confidence.
+Relationship:
+    IP -> Server
+
+Possible metadata:
+    confidence: 0.82
+    sources:
+        - Splunk
+        - Databricks
+    evidence:
+        - matching hostname
+        - repeated association
+
+10. Where the Agentic AI Fits
+The agent should be used primarily for investigation and deciding what to do next, not for inventing facts that could be derived deterministically.
+User:
+    "Investigate 10.20.30.45"
+
+Agent:
+    1. Find the asset/server
+    2. Get ServiceNow details
+    3. Search recent Splunk events
+    4. Query Databricks history
+    5. Correlate findings
+    6. Identify missing information
+    7. Decide whether another tool call is useful
+    8. Produce an investigation summary
+
+This is where an agent is genuinely useful: choosing the investigation path dynamically. A fixed API call such as 'get incident by IP' does not need an LLM.
+11. MCP Role
+MCP can provide standardized tools to the agent. Possible tools could include:
+Splunk MCP:
+    search_logs(ip, time_range)
+    get_alert(alert_id)
+    get_host(hostname)
+
+ServiceNow MCP:
+    get_incidents(ip)
+    get_configuration_item(ip)
+    get_changes(server)
+    get_owner(server)
+
+Databricks MCP:
+    query_asset_history(ip)
+    query_security_events(ip)
+    get_server_metadata(ip)
+
+MCP should be treated as the tool interface for the agent, not as the whole backend architecture.
+12. Two Useful Graph Views
+It may be useful to distinguish between a relatively stable infrastructure/knowledge graph and an event/investigation graph.
+Knowledge / infrastructure graph:
+
+IP
+ |
+Server
+ |--- Owner
+ |--- Application
+ |--- Database
+ |--- Incident
+
+Investigation / event graph:
+
+IP
+ |
+ +--- failed login
+ +--- successful login
+ +--- process execution
+ +--- network connection
+ +--- malware alert
+
+These can be connected through shared entities such as Server, IP, Alert, and Incident.
+This separation is conceptual; the implementation can use one graph database with different node and relationship types if that is simpler.
+13. Technology Stack Candidates
+Layer	Candidate	Purpose
+Frontend	React + TypeScript	UI
+Graph visualization	Cytoscape.js	Interactive relationship graph
+API	GraphQL	Frontend/backend data API
+GraphQL server	Apollo Server or GraphQL Yoga	GraphQL implementation
+Graph database	Neo4j	Nodes + relationships
+Graph query	Cypher	Query/traverse Neo4j
+Backend	Python + FastAPI	Application/integration services
+Agent orchestration	LangGraph	Stateful agent workflow
+LLM framework	LangChain (where useful)	LLM/tool abstractions
+Tool protocol	MCP	Expose Splunk/ServiceNow/Databricks tools
+Data validation	Pydantic	Typed normalized models
+Entity resolution	Custom Python rules initially	Match records/entities
+Cache	Redis	Cache repeated lookups
+Background jobs	Celery + Redis initially / Temporal later	Long-running work
+Auth	OAuth2/OIDC + JWT	Authentication/authorization
+Observability	OpenTelemetry + Prometheus/Grafana	Trace/monitor the platform
+Containers	Docker	Packaging/deployment
+14. Recommended MVP — Do Not Build Everything at Once
+The first implementation should prove the core data/graph idea before adding an autonomous agent.
+MVP Phase 1:
+
+React
+  |
+FastAPI + GraphQL
+  |
+Neo4j
+  ^
+Python ingestion
+  ^
+Sample/mock Splunk + ServiceNow + Databricks data
+
+Goal:
+    Enter IP -> get graph -> inspect nodes/edges/evidence
+
+Phase 2:
+    Add real source integrations
+
+Phase 3:
+    Add Cytoscape.js rich graph UI
+
+Phase 4:
+    Add MCP tools
+
+Phase 5:
+    Add LangGraph agent for investigation
+
+Phase 6:
+    Add Redis/background jobs/auth/observability/hardening
+
+15. Example GraphQL Query
+query InvestigateIP($ip: String!) {
+    ip(address: $ip) {
+        address
+
+        server {
+            hostname
+
+            owner {
+                name
+            }
+
+            incidents {
+                id
+                title
+                status
+            }
+        }
+
+        events {
+            timestamp
+            type
+            source
+        }
+    }
+}
+The exact schema will depend on the final Neo4j model. The important point is that GraphQL lets the frontend ask for the particular slice of the graph it needs.
+16. Example Neo4j/Cypher Traversal
+MATCH (ip:IP {address: "10.20.30.45"})
+      -[:RESOLVES_TO]->
+      (server:Server)
+      -[:OWNED_BY]->
+      (owner:User)
+RETURN ip, server, owner
+This demonstrates the fundamental distinction: Cypher queries the graph database; GraphQL exposes application data to the frontend.
+17. What Is Actually Hard / Valuable in This Project
+The project should not be positioned merely as 'a GraphQL project'. GraphQL is only one component. The technically interesting parts are:
+•	Cross-source data normalization
+•	Entity resolution and correlation
+•	Graph schema / ontology design
+•	Evidence and provenance
+•	Confidence scoring
+•	Agent orchestration
+•	MCP-based source integrations
+•	Security-aware access control
+•	Efficient graph traversal
+•	Interactive investigation UI
+•	Explainable AI findings
+18. Guiding Architectural Principle
+AI discovers and investigates. Code verifies and correlates. The graph database remembers. GraphQL exposes. Visualization explains.
+AI
+ |
+ | "What should I investigate?"
+ v
+MCP
+ |
+ v
+Source Systems
+ |
+ v
+Raw Evidence
+ |
+ v
+Normalization + Entity Resolution
+ |
+ v
+Neo4j
+ |
+ v
+GraphQL API
+ |
+ v
+Cytoscape.js
+ |
+ v
+User
+
+19. Handoff Instructions for the Next AI Agent
+When this document is provided in a new conversation, treat it as the current project context. The user is building the platform on another PC and wants to continue from this architecture rather than restart the conceptual discussion.
+•	First understand the project as an AI-assisted Cybersecurity Knowledge Graph / Asset Investigation Platform.
+•	Do not reduce the project to 'a GraphQL project'. GraphQL is the API layer.
+•	Assume Neo4j is the leading graph database candidate unless the user changes that decision.
+•	Treat entity resolution/normalization as a critical architectural component.
+•	Do not recommend letting the LLM invent authoritative relationships.
+•	Use deterministic source evidence for factual relationships and let AI investigate, explain, and choose next steps.
+•	MCP is intended as a tool interface for Splunk, ServiceNow, and Databricks.
+•	LangGraph is a strong candidate for the stateful investigation workflow.
+•	React + TypeScript + Cytoscape.js is the leading frontend direction.
+•	The user wants practical explanations and architecture decisions, not generic definitions.
+•	When suggesting implementation steps, prefer a small MVP first and progressively add complexity.
+20. Immediate Next Step
+The next useful discussion should turn this architecture into a concrete MVP design: define the initial Neo4j node/relationship schema, define normalized Pydantic models for the three sources, decide how sample data will be generated/ingested, define the first GraphQL schema, and build the first 'enter IP -> retrieve graph -> render graph' vertical slice. Only after that should the agent/MCP layer be added.
